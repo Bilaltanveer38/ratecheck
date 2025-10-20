@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/chromedp/chromedp"
 )
 
 type Result struct {
@@ -171,6 +173,7 @@ func main() {
 		timeout      time.Duration
 		outPrefix    string
 		wordlistPath string
+		mode         string
 	)
 
 	flag.StringVar(&target, "target", "", "Target URL. Use {query} placeholder, e.g., https://www.google.com/search?q={query}")
@@ -185,6 +188,7 @@ func main() {
 	flag.DurationVar(&timeout, "timeout", 8*time.Second, "Per-request timeout")
 	flag.StringVar(&outPrefix, "out", "ratecheck", "Output file prefix (JSON/CSV)")
 	flag.StringVar(&wordlistPath, "wordlist", "", "Optional path to a wordlist file for {query} values")
+	flag.StringVar(&mode, "mode", "http", "Request mode: http | headless") // <-- NEW FLAG
 
 	flag.Parse()
 
@@ -282,6 +286,24 @@ func main() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	// === HEADLESS REQUEST FUNCTION ===
+	runHeadlessRequest := func(urlStr string) (status string, blocked bool, err error) {
+		hctx, cancel := chromedp.NewContext(ctx)
+		defer cancel()
+
+		var html string
+		err = chromedp.Run(hctx,
+			chromedp.Navigate(urlStr),
+			chromedp.WaitReady("body", chromedp.ByQuery),
+			chromedp.InnerHTML("html", &html, chromedp.ByQuery),
+		)
+		if err != nil {
+			return "navigation_error", false, err
+		}
+		blocked = bodyLooksBlocked([]byte(html))
+		return "ok", blocked, nil
+	}
+
 	dispatch := func(secIdx int, rps float64) {
 		n := int(math.Round(rps))
 		if n < 1 {
@@ -290,13 +312,37 @@ func main() {
 		perSec[secIdx].PlannedRPS = rps
 		perSec[secIdx].Sent = n
 		for i := 0; i < n; i++ {
-			sem <- struct{}{} // acquire
+			sem <- struct{}{}
 			atomic.AddInt64(&reqSent, 1)
 			go func(sec int) {
-				defer func() { <-sem }() // release
+				defer func() { <-sem }()
 				q := randQuery(words)
 				urlStr := replaceQueryPlaceholder(target, q)
 
+				t0 := time.Now()
+				if mode == "headless" {
+					_, blocked, err := runHeadlessRequest(urlStr)
+					latMs := time.Since(t0).Seconds() * 1000
+					latStore.add(latMs)
+					if err != nil {
+						perSec[sec].Err5xx++
+						atomic.AddInt64(&res5xx, 1)
+						return
+					}
+					atomic.AddInt64(&resOK, 1)
+					perSec[sec].OK++
+					if blocked {
+						perSec[sec].BlockedSignals++
+						if !blockOnce.Load() {
+							blockOnce.Store(true)
+							blockAt.Store(int64(sec))
+							blockWhy.Store("body_phrase_detected")
+						}
+					}
+					return
+				}
+
+				// HTTP mode (existing logic)
 				req, _ := http.NewRequest(method, urlStr, nil)
 				req = req.WithContext(ctx)
 				req.Header.Set("User-Agent", ua)
@@ -306,19 +352,16 @@ func main() {
 						req.Header.Set(strings.TrimSpace(kv[0]), strings.TrimSpace(kv[1]))
 					}
 				}
-				t0 := time.Now()
 				resp, err := client.Do(req)
 				latMs := time.Since(t0).Seconds() * 1000
 				latStore.add(latMs)
 				if err != nil {
-					// treat as 5xx-ish for counting purposes
 					perSec[sec].Err5xx++
 					atomic.AddInt64(&res5xx, 1)
 					return
 				}
 				defer resp.Body.Close()
 
-				// read a limited body to detect blocking phrases
 				limited := io.LimitReader(resp.Body, 8192)
 				body, _ := io.ReadAll(limited)
 
@@ -333,6 +376,7 @@ func main() {
 					atomic.AddInt64(&res5xx, 1)
 					perSec[sec].Err5xx++
 				}
+
 				if isBlockingStatus(status) || bodyLooksBlocked(body) {
 					perSec[sec].BlockedSignals++
 					if !blockOnce.Load() {
@@ -365,13 +409,12 @@ func main() {
 		default:
 		}
 	}
-	// wait for all workers to finish
+
 	for i := 0; i < cap(sem); i++ {
-		sem <- struct{}{} // drain to ensure all goroutines returned
+		sem <- struct{}{}
 	}
 
 	p50, p90, p99 := latStore.quantiles()
-
 	res := Result{
 		StartedAt:    start,
 		EndedAt:      time.Now(),
